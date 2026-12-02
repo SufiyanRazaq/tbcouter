@@ -1,6 +1,12 @@
 import seed from './seed.json' with { type: 'json' };
 import { normalize, resolveReading, validateTransition, csvEscape, dateRange, calendarDays } from './domain.js';
 
+import { warRules } from './war-scoring.js';
+import { handleReports } from './reports.js';
+import { chestTrackerCredentialsReady } from './chesttracker-client.js';
+import { configureChestTracker, readChestTrackerSettings } from './chesttracker-store.js';
+import { checkChestTrackerConnection, getChestTrackerStatus, runChestTrackerSync } from './chesttracker-sync.js';
+
 const now = () => new Date().toISOString();
 const uuid = () => crypto.randomUUID();
 const enc = new TextEncoder();
@@ -12,6 +18,7 @@ const integer = (value, min = 0, max = 10000000) => { const n = Number(value); i
 const all = async (db, sql, ...params) => (await db.prepare(sql).bind(...params).all()).results;
 const first = (db, sql, ...params) => db.prepare(sql).bind(...params).first();
 const run = (db, sql, ...params) => db.prepare(sql).bind(...params).run();
+const feedRangeError = 'That time belongs to ChestTracker sync. Choose a time before the sync start or correct the matching imported entry.';
 
 async function body(request) {
   if (Number(request.headers.get('Content-Length')) > 260000) fail(413, 'This request is too large.');
@@ -68,7 +75,8 @@ async function getState(db, url, admin) {
   const period = ['today','week','month','all'].includes(url.searchParams.get('period')) ? url.searchParams.get('period') : 'week';
   const range = dateRange(period, settings.timezone);
   const days=calendarDays(period,settings.timezone);
-  const [players, catalog, summary, leaderboard, daily, recent, reviews, activity, capture, reviewCount, distribution] = await Promise.all([
+  const [chestTracker, players, catalog, summary, leaderboard, daily, recent, reviews, activity, capture, reviewCount, distribution] = await Promise.all([
+    admin ? readChestTrackerSettings(db) : null,
     all(db, 'SELECT * FROM players ORDER BY active DESC, name COLLATE NOCASE'),
     all(db, 'SELECT * FROM catalog ORDER BY active DESC, level, name COLLATE NOCASE'),
     first(db, `SELECT COALESCE(SUM(e.quantity),0) chests, COALESCE(SUM(e.points*e.quantity),0) points, COUNT(DISTINCT CASE WHEN p.active=1 THEN e.player_id END) contributors FROM entries e LEFT JOIN players p ON p.id=e.player_id WHERE e.status='confirmed' AND e.occurred_at>=?`, range.start),
@@ -84,11 +92,13 @@ async function getState(db, url, admin) {
   return {
     settings: { clanName: settings.clan_name, clanTag: settings.clan_tag, timezone: settings.timezone, weeklyTarget: settings.weekly_target },
     admin, configured: !!settings.password_hash, period, rangeStart: range.start,
+    warCatalogLoaded: catalog.some(c => c.id.startsWith('war-')),
     players: players.map(p => ({...p, aliases: admin ? JSON.parse(p.aliases) : []})),
     catalog: catalog.map(c => ({...c, aliases: admin ? JSON.parse(c.aliases) : []})),
     summary: {...summary, members: players.filter(p=>p.active).length, reviews: admin ? reviewCount.count : 0},
     leaderboard, daily, recent, reviews, activity, capture,
-    distribution, knownChests: admin ? seed.chestNames : [], legacyCount: admin ? seed.players.length : 0,
+    ...(admin ? { chestTrackerEnabled: Boolean(chestTracker?.starts_at) } : {}),
+    distribution, knownChests: admin ? [...new Set([...seed.chestNames, ...catalog.map(c => c.match_name).filter(Boolean)])] : [], legacyCount: admin ? seed.players.length : 0,
   };
 }
 
@@ -111,7 +121,9 @@ async function manualFields(db, input) {
   if (!rule) fail(400, 'Choose an active points rule.');
   const at = input.occurredAt ? new Date(input.occurredAt) : new Date();
   if (!Number.isFinite(+at) || +at > Date.now() + 5*60000 || +at < Date.UTC(2000,0,1)) fail(400,'Enter a valid chest date.');
-  return { player, rule, chestName: clean(input.chestName) || rule.name, quantity: integer(input.quantity ?? 1,1,100), occurredAt: at.toISOString() };
+  const chestName = clean(input.chestName) || rule.match_name || rule.name;
+  if (rule.match_name && normalize(chestName) !== normalize(rule.match_name)) fail(400,'This rule is for '+rule.match_name+'.');
+  return { player, rule, chestName, quantity: integer(input.quantity ?? 1,1,100), occurredAt: at.toISOString() };
 }
 
 async function handle(request, env) {
@@ -171,7 +183,36 @@ async function handle(request, env) {
     const keys=['occurred_at','player_name','chest_name','source','level','points','quantity','total_points','status','origin','id'];
     return new Response('\ufeff'+[keys.join(','),...rows.map(r=>keys.map(k=>csvEscape(r[k])).join(','))].join('\r\n'),{headers:{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="clan-chests.csv"','Cache-Control':'no-store'}});
   }
+  const report = await handleReports({db,path,method,request,url,admin,body,json,fail,auditStatement});
+  if (report) return report;
   if (!admin) fail(401,'Sign in as admin to manage your clan.');
+
+  if (path === '/api/integrations/chesttracker' && method === 'GET') {
+    return json(await getChestTrackerStatus(env));
+  }
+  if (path === '/api/integrations/chesttracker' && method === 'PUT') {
+    const input = await body(request);
+    if (typeof input?.enabled !== 'boolean') fail(400, 'Choose whether to enable ChestTracker sync.');
+    if (input.enabled && !chestTrackerCredentialsReady(env)) fail(409, 'Set the ChestTracker credentials in Cloudflare before enabling sync.');
+    await configureChestTracker(db, { enabled: input.enabled, startsAt: input.startsAt, beforeEnable: () => checkChestTrackerConnection(env) });
+    return json(await getChestTrackerStatus(env));
+  }
+  if (path === '/api/integrations/chesttracker/sync' && method === 'POST') {
+    await runChestTrackerSync(env, seed.chestNames);
+    return json(await getChestTrackerStatus(env));
+  }
+
+  if (path === '/api/catalog/war' && method === 'POST') {
+    // A single statement applies the complete profile. Existing edits survive re-imports.
+    const apply = db.prepare(`INSERT INTO catalog(id,name,source,level,points,aliases,match_name,category)
+      SELECT value->>'id', (value->>'matchName') || ' · ' || (value->>'source'),
+        value->>'source',value->>'level',value->>'points',value->>'aliases',
+        value->>'matchName',value->>'category'
+      FROM json_each(?) WHERE 1 ON CONFLICT(id) DO NOTHING`).bind(JSON.stringify(warRules));
+    const result = await apply.run();
+    if (result.meta.changes) await auditStatement(db,'catalog.imported','war',`Imported ${result.meta.changes} WAR scoring definitions`).run();
+    return json({count:result.meta.changes,total:warRules.length});
+  }
 
   if (path === '/api/settings' && method === 'PUT') {
     const input=await body(request);
@@ -202,8 +243,14 @@ async function handle(request, env) {
     const others=await all(db,'SELECT * FROM players WHERE id!=?',id);
     if (others.some(p=>[p.name,...JSON.parse(p.aliases)].some(a=>keys.includes(normalize(a))))) fail(409,'That name or alias already belongs to another player.');
     const role=['Leader','Officer','Member'].includes(input.role)?input.role:'Member';
-    if (method==='PUT' && !await first(db,'SELECT id FROM players WHERE id=?',id)) fail(404,'Player not found.');
-    const statement=method==='POST'?db.prepare('INSERT INTO players(id,name,normalized_name,aliases,role,active,created_at) VALUES(?,?,?,?,?,?,?)').bind(id,name,normalize(name),JSON.stringify(playerAliases),role,1,now()):db.prepare('UPDATE players SET name=?,normalized_name=?,aliases=?,role=?,active=? WHERE id=?').bind(name,normalize(name),JSON.stringify(playerAliases),role,input.active===false||input.active===0?0:1,id);
+    const existing = method==='PUT' ? await first(db,'SELECT guards_level FROM players WHERE id=?',id) : null;
+    if (method==='PUT' && !existing) fail(404,'Player not found.');
+    const guardsLevel = integer(input.guardsLevel ?? existing?.guards_level ?? 0,0,12);
+    const statement=method==='POST'
+      ? db.prepare('INSERT INTO players(id,name,normalized_name,aliases,role,active,created_at,guards_level) VALUES(?,?,?,?,?,?,?,?)')
+        .bind(id,name,normalize(name),JSON.stringify(playerAliases),role,1,now(),guardsLevel)
+      : db.prepare('UPDATE players SET name=?,normalized_name=?,aliases=?,role=?,active=?,guards_level=? WHERE id=?')
+        .bind(name,normalize(name),JSON.stringify(playerAliases),role,input.active===false||input.active===0?0:1,guardsLevel,id);
     await db.batch([statement,auditStatement(db,method==='POST'?'player.added':'player.updated',id,`${name} · ${role}${input.active===false?' · archived':''}`)]);
     return json({ok:true,id});
   }
@@ -213,20 +260,35 @@ async function handle(request, env) {
     const level=integer(input.level,0,999); const points=integer(input.points);
     const source=clean(input.source)||name;
     const ruleAliases=validAliases(input.aliases||[]);
-    const statement=method==='POST'?db.prepare('INSERT INTO catalog(id,name,source,level,points,aliases,active) VALUES(?,?,?,?,?,?,1)').bind(id,name,source,level,points,JSON.stringify(ruleAliases)):db.prepare('UPDATE catalog SET name=?,source=?,level=?,points=?,aliases=?,active=? WHERE id=?').bind(name,source,level,points,JSON.stringify(ruleAliases),input.active===false||input.active===0?0:1,id);
+    const existing = method==='PUT' ? await first(db,'SELECT * FROM catalog WHERE id=?',id) : null;
+    if (method==='PUT' && !existing) fail(404,'Scoring rule not found.');
+    const exact = input.exact ?? Boolean(existing?.match_name);
+    const category = clean(input.category ?? existing?.category,80);
+    const fields = [exact ? name+' · '+source : name,source,level,points,JSON.stringify(ruleAliases),exact?name:null,category];
+    const statement=method==='POST'
+      ? db.prepare('INSERT INTO catalog(name,source,level,points,aliases,match_name,category,id) VALUES(?,?,?,?,?,?,?,?)').bind(...fields,id)
+      : db.prepare('UPDATE catalog SET name=?,source=?,level=?,points=?,aliases=?,match_name=?,category=?,active=? WHERE id=?')
+        .bind(...fields,input.active===false||input.active===0?0:1,id);
     await db.batch([statement,auditStatement(db,method==='POST'?'rule.added':'rule.updated',id,`${name} · level ${level} · ${points} points; existing entries keep their awarded points`)]);
     return json({ok:true,id});
   }
   if (path === '/api/entries' && method === 'POST') {
     const input=await body(request); const id=clean(input.id)||uuid();
-    if (!/^[a-zA-Z0-9:_-]{8,150}$/.test(id)) fail(400,'Invalid entry identifier.');
+    if (!/^[a-zA-Z0-9:_-]{8,150}$/.test(id) || id.startsWith('chesttracker:')) fail(400,'Invalid entry identifier.');
     const existing=await first(db,'SELECT id FROM entries WHERE id=?',id); if (existing) return json({ok:true,id,duplicate:true});
     const {player,rule,chestName,quantity,occurredAt}=await manualFields(db,input); const timestamp=now();
-    const result=await db.batch([
-      db.prepare(`INSERT OR IGNORE INTO entries(id,player_id,player_name,catalog_id,chest_name,source,level,points,quantity,status,origin,occurred_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'confirmed','manual',?,?,?)`).bind(id,player.id,player.name,rule.id,chestName,rule.source,rule.level,rule.points,quantity,occurredAt,timestamp,timestamp),
-      auditStatement(db,'entry.added',id,`${quantity} × ${chestName} from ${player.name}; ${rule.points*quantity} points`),
+    const [result]=await db.batch([
+      db.prepare(`INSERT OR IGNORE INTO entries(id,player_id,player_name,catalog_id,chest_name,source,level,points,quantity,status,origin,occurred_at,created_at,updated_at,category)
+        SELECT ?,?,?,?,?,?,?,?,?,'confirmed','manual',?,?,?,?
+        WHERE NOT EXISTS(SELECT 1 FROM chesttracker_sync WHERE starts_at<=?)`)
+        .bind(id,player.id,player.name,rule.id,chestName,rule.source,rule.level,rule.points,quantity,occurredAt,timestamp,timestamp,rule.category,occurredAt),
+      db.prepare(`INSERT INTO audit_log(id,action,entity_id,detail,created_at)
+        SELECT ?,'entry.added',?,?,? WHERE changes()>0`)
+        .bind(uuid(),id,`${quantity} × ${chestName} from ${player.name}; ${rule.points*quantity} points`,timestamp),
     ]);
-    return json({ok:true,id,duplicate:!result[0].meta.changes});
+    if (result.meta.changes) return json({ok:true,id,duplicate:false});
+    if (await first(db,'SELECT id FROM entries WHERE id=?',id)) return json({ok:true,id,duplicate:true});
+    fail(409,feedRangeError);
   }
   const entryMatch=path.match(/^\/api\/entries\/([^/]+)(?:\/(evidence|void|restore))?$/);
   if (entryMatch) {
@@ -244,8 +306,16 @@ async function handle(request, env) {
       const {player,rule,chestName,quantity,occurredAt}=await manualFields(db,input);
       const points=existing.catalog_id===rule.id && existing.status!=='review' ? existing.points : rule.points;
       if (input.updatedAt!==existing.updated_at) fail(409,'This entry changed in another window. Refresh before editing.');
-      const result=await run(db,`UPDATE entries SET player_id=?,player_name=?,catalog_id=?,chest_name=?,source=?,level=?,points=?,quantity=?,status='confirmed',review_reason='',occurred_at=?,updated_at=? WHERE id=? AND updated_at=?`,player.id,player.name,rule.id,chestName,rule.source,rule.level,points,quantity,occurredAt,now(),id,existing.updated_at);
-      if (!result.meta.changes) fail(409,'This entry changed in another window. Refresh before editing.');
+      const result=await run(db,`UPDATE entries SET player_id=?,player_name=?,catalog_id=?,chest_name=?,source=?,level=?,points=?,quantity=?,status='confirmed',review_reason='',occurred_at=?,updated_at=?,category=?
+        WHERE id=? AND updated_at=? AND NOT EXISTS(SELECT 1 FROM chesttracker_sync WHERE starts_at IS NOT NULL AND
+          ((entries.chesttracker_id IS NULL AND starts_at<=?) OR (entries.chesttracker_id IS NOT NULL AND starts_at>?)))`,
+        player.id,player.name,rule.id,chestName,rule.source,rule.level,points,quantity,occurredAt,now(),rule.category,id,existing.updated_at,occurredAt,occurredAt);
+      if (!result.meta.changes) {
+        const { starts_at: startsAt } = await readChestTrackerSettings(db);
+        if (startsAt && existing.chesttracker_id && occurredAt < startsAt) fail(409,'Choose a time at or after the ChestTracker sync start for this imported entry.');
+        if (startsAt && !existing.chesttracker_id && occurredAt >= startsAt) fail(409,feedRangeError);
+        fail(409,'This entry changed in another window. Refresh before editing.');
+      }
       await auditStatement(db,'entry.corrected',id,{reason,before:{player:existing.player_name,chest:existing.chest_name,points:existing.points,status:existing.status},after:{player:player.name,chest:chestName,points,status:'confirmed'}}).run();
       return json({ok:true});
     }
@@ -254,8 +324,13 @@ async function handle(request, env) {
     const input=await body(request); const id=uuid(); const clientId=clean(input.clientId,100); if (!clientId) fail(400,'Missing capture device identifier.');
     const badge=integer(input.badge,0,99999); const seconds=Math.floor(Date.now()/1000);
     await run(db,`UPDATE capture_sessions SET status='closed',ended_at=? WHERE status='active' AND lease_until<=?`,now(),seconds);
-    const result=await run(db,`INSERT INTO capture_sessions(id,client_id,last_badge,lease_until,started_at) SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM capture_sessions WHERE status='active')`,id,clientId,badge,seconds+90,now());
-    if (!result.meta.changes) fail(409,'Another capture session is running. Stop it or wait 90 seconds before connecting here.');
+    const result=await run(db,`INSERT INTO capture_sessions(id,client_id,last_badge,lease_until,started_at)
+      SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM capture_sessions WHERE status='active')
+        AND NOT EXISTS(SELECT 1 FROM chesttracker_sync WHERE starts_at IS NOT NULL)`,id,clientId,badge,seconds+90,now());
+    if (!result.meta.changes) {
+      if ((await readChestTrackerSettings(db)).starts_at) fail(409,'ChestTracker sync owns the new chest records. Open ChestTracker sync to check the connection.');
+      fail(409,'Another capture session is running. Stop it or wait 90 seconds before connecting here.');
+    }
     await auditStatement(db,'capture.started',id,`Capture connected with ${badge} gifts remaining`).run();
     return json({ok:true,id,nextSeq:1});
   }
@@ -282,18 +357,25 @@ async function handle(request, env) {
     const occurredAt=new Date(input.occurredAt); if (!Number.isFinite(+occurredAt)||+occurredAt>Date.now()+300000||+occurredAt<new Date(session.started_at).getTime()-60000) fail(400,'Invalid capture timestamp.');
     const timestamp=now();
     const result=await db.batch([
-      db.prepare(`INSERT OR IGNORE INTO entries(id,player_id,player_name,catalog_id,chest_name,source,level,points,quantity,status,origin,confidence,raw_text,evidence,review_reason,capture_session_id,capture_seq,badge_before,badge_after,occurred_at,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,1,?,'capture',?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM capture_sessions WHERE id=? AND status='active' AND next_seq=? AND last_badge=? AND lease_until>?)`).bind(id,resolved.playerId,resolved.playerName,resolved.catalogId,resolved.chestName,resolved.source,resolved.level,resolved.points,resolved.status,input.confidence,rawText,evidence,resolved.reviewReason,sessionId,seq,input.badgeBefore,input.badgeAfter,occurredAt.toISOString(),timestamp,timestamp,sessionId,seq,input.badgeBefore,Math.floor(Date.now()/1000)),
+      db.prepare(`INSERT OR IGNORE INTO entries(id,player_id,player_name,catalog_id,chest_name,source,level,points,quantity,status,origin,confidence,raw_text,evidence,review_reason,capture_session_id,capture_seq,badge_before,badge_after,occurred_at,created_at,updated_at,category) SELECT ?,?,?,?,?,?,?,?,1,?,'capture',?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM capture_sessions WHERE id=? AND status='active' AND next_seq=? AND last_badge=? AND lease_until>?)`).bind(id,resolved.playerId,resolved.playerName,resolved.catalogId,resolved.chestName,resolved.source,resolved.level,resolved.points,resolved.status,input.confidence,rawText,evidence,resolved.reviewReason,sessionId,seq,input.badgeBefore,input.badgeAfter,occurredAt.toISOString(),timestamp,timestamp,resolved.category,sessionId,seq,input.badgeBefore,Math.floor(Date.now()/1000)),
       db.prepare(`UPDATE capture_sessions SET last_badge=?,next_seq=next_seq+1,lease_until=? WHERE id=? AND next_seq=? AND EXISTS(SELECT 1 FROM entries WHERE id=?)`).bind(input.badgeAfter,Math.floor(Date.now()/1000)+90,sessionId,seq,id),
     ]);
     if (!result[0].meta.changes) { const saved=await first(db,'SELECT status FROM entries WHERE id=?',id); if (saved) return json({ok:true,id,status:saved.status,duplicate:true}); fail(409,'The capture changed in another window. Pause and reconnect.'); }
     return json({ok:true,id,status:resolved.status,reviewReason:resolved.reviewReason});
   }
   if (path === '/api/backup' && method === 'GET') {
-    const [settings,players,catalog]=await Promise.all([first(db,'SELECT clan_name,clan_tag,timezone,weekly_target FROM settings WHERE id=1'),all(db,'SELECT * FROM players'),all(db,'SELECT * FROM catalog')]);
+    const [settings,players,catalog,cycles,events,eventResults,chestTracker]=await Promise.all([
+      first(db,'SELECT clan_name,clan_tag,timezone,weekly_target FROM settings WHERE id=1'),
+      all(db,'SELECT * FROM players'),all(db,'SELECT * FROM catalog'),all(db,'SELECT * FROM chest_cycles'),
+      all(db,'SELECT * FROM clan_events'),all(db,'SELECT * FROM clan_event_results'),
+      first(db,'SELECT starts_at,cursor_at FROM chesttracker_sync WHERE id=1'),
+    ]);
     const exportedAt=now();
     async function* chunks(){
-      yield JSON.stringify({version:1,exportedAt,settings,players,catalog}).slice(0,-1)+',"entries":[';
+      yield JSON.stringify({version:2,exportedAt,settings,players,catalog,cycles,events,eventResults,chestTracker}).slice(0,-1)+',"chestTrackerRecords":[';
       let cursor='';let separator='';
+      while(true){const rows=await all(db,'SELECT * FROM chesttracker_records WHERE source_id>? AND imported_at<=? ORDER BY source_id LIMIT 200',cursor,exportedAt);if(!rows.length)break;yield separator+rows.map(r=>JSON.stringify(r)).join(',');separator=',';cursor=rows.at(-1).source_id;}
+      yield '],"entries":[';cursor='';separator='';
       while(true){const rows=await all(db,'SELECT * FROM entries WHERE id>? AND created_at<=? ORDER BY id LIMIT 30',cursor,exportedAt);if(!rows.length)break;yield separator+rows.map(r=>JSON.stringify(r)).join(',');separator=',';cursor=rows.at(-1).id;}
       yield '],"auditLog":[';cursor='';separator='';
       while(true){const rows=await all(db,'SELECT * FROM audit_log WHERE id>? AND created_at<=? ORDER BY id LIMIT 200',cursor,exportedAt);if(!rows.length)break;yield separator+rows.map(r=>JSON.stringify(r)).join(',');separator=',';cursor=rows.at(-1).id;}
@@ -310,6 +392,9 @@ async function seedCatalog(db) {
 }
 
 export default {
+  async scheduled(_controller, env) {
+    await runChestTrackerSync(env, seed.chestNames, { scheduled: true });
+  },
   async fetch(request,env) {
     let response;
     try {

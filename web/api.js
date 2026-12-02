@@ -1,5 +1,7 @@
+export const publicReport = new URLSearchParams(location.search).get('public') === '1';
+
 export async function api(path, options = {}) {
-  const response = await fetch('/api' + path, { credentials: 'same-origin', ...options, headers: { 'Content-Type': 'application/json', ...options.headers }, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
+  const response = await fetch('/api' + path, { credentials: publicReport ? 'omit' : 'same-origin', ...options, headers: { 'Content-Type': 'application/json', ...options.headers }, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
   const data = await response.json();
   if (!response.ok) { const error = new Error(data.error || 'The request failed.'); error.status = response.status; throw error; }
   return data;

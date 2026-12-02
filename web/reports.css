@@ -1,0 +1,14 @@
+.report-panel { margin-bottom: 18px; }
+.report-summary { padding: 0 20px 16px; }
+.report-controls, .report-event-info { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; padding: 0 20px 16px; }
+.report-controls select { max-width: 100%; padding: 7px; margin-left: 6px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: inherit; font: inherit; }
+.report-controls label { min-width: 0; }
+.report-controls .search-box { min-width: 160px; }
+.report-table { min-width: 560px; }
+.report-progress { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.report-events { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px,100%),1fr)); gap: 10px; padding: 0 20px 16px; }
+.report-events button { display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 6px 8px; text-align: left; border: 1px solid var(--line); border-radius: 7px; padding: 12px; }
+.report-events button.chosen { border-color: #66855e; background: #edf3e9; }
+.report-events button strong { grid-column: 1 / -1; }
+.report-event-info p { flex-basis: 100%; margin: 0; white-space: pre-wrap; }
+.points-library-table td:last-child { text-align: right; }

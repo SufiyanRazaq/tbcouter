@@ -9,6 +9,25 @@ The website replaces the old CSV workflow with a public clan report and a passwo
 3. Review the 46 scoring rules imported from the previous counter. In **Points library**, add or edit chest names, exact game sources, levels, points, and approved OCR aliases. Use level 0 for sources without a level.
 4. Share the website's ordinary URL with the clan. Viewers can see confirmed entries, member contributions, points, and CSV exports. They cannot change records or see screenshot evidence.
 
+## WAR scoring, cycles, and events
+
+- In **Points library**, use **Load WAR rules** to install the 288 chest definitions observed in WAR’s points grid on 27 November 2026. Future matching readings use the exact name, source, and level. Re-importing preserves edits and existing entries keep their awarded points.
+- In **Players**, record each member’s Guardsmen level. In **Cycles**, save the exact game-reset start and end and the points and shop chest targets that apply to that cycle. Cycle totals use confirmed entries dated at or after the start and before the end. Select a member to see their breakdown.
+- In **Clan events**, enter the event dates, Guardsmen targets, and any summon plan. Paste results as `Player name | 600000 | G6 | raided` (tabs also work). The roster name or an approved alias must match. Guardsmen level and vault status are optional. Rows update existing results for that event. Publish the event to show it on the public report.
+- Choose **Ancients** as the chest category to include classified chests in the event. Published Ancients event scores and vault statuses appear in the cycle where the event starts. The counters refresh from saved entries. Tournament scores and vault status come from the results you submit.
+- The admin header opens a separate read-only **Public report** tab. Share that link with members.
+
+## Scheduled ChestTracker imports
+
+Clan Ledger uses the [documented ChestTracker chest API](https://chesttracker.com/docs/api#tag/chests/GET/v1/chests) to import records already collected for your clan. The Cloudflare Worker checks the feed every 15 minutes. The time a new gift appears depends on ChestTracker's own scan schedule. Keep the upstream collector connected. Tournament points and vault status still come from the event results you submit.
+
+1. In the **clan-ledger** Worker's Cloudflare settings, add **Secret** variables named `CHESTTRACKER_EMAIL`, `CHESTTRACKER_PASSWORD`, and `CHESTTRACKER_MEMBER_ID`. Use a ChestTracker account with WAR member access. The member ID is the UUID of that account's WAR membership from the ChestTracker API. For an externally issued clan-scoped bearer credential, use `CHESTTRACKER_TOKEN` instead and rotate it before expiry. Worker secrets are excluded from the website and JSON backup.
+2. Load the WAR rules or add your own scoring rules in **Points library**. Add players under **Players**, including their exact in-game names or approved aliases.
+3. In **ChestTracker sync**, choose a start time after the most recent manual or captured chest, then enable imports. The connection is checked before saving the start time. The interval from this time onward belongs to ChestTracker, including during pauses. Earlier manual entries remain editable. Use **Import now** to process available records on demand.
+4. Open **Review queue** to resolve missing players, unmatched scoring rules, and invalid times or quantities. Awarded points use your own rules and each gift's generation time. If the provider changes a saved quantity, compare the listed values in **ChestTracker sync** and correct the ledger entries as needed.
+
+Distinct provider IDs remain distinct even when their names and timestamps match. A retry with the same ID adds no points. Grouped quantities are preserved, with large quantities split across linked ledger entries. Each run saves its progress, so an interrupted run can finish on the next check. The feed can only report records ChestTracker collected.
+
 ## Live capture
 
 Use Chrome on a laptop for the most practical tab-sharing workflow. Safari can be used where its screen-sharing support is available. The website does not log in to Total Battle.
@@ -54,7 +73,7 @@ If the session has expired, download the pending readings. **Download & archive*
 - Pending review and voided records do not affect chest or point totals.
 - Points are stored as a snapshot on each entry. Editing a points rule applies to future entries. Correcting an entry without changing its rule keeps its previous awarded points.
 - Export the filtered ledger as CSV. Formula-like names are escaped for spreadsheet safety.
-- **Clan settings → Download JSON backup** exports players, rules, entries, private evidence, and the audit log. Store that file privately. It excludes passwords and login sessions. Restoring a full backup currently requires a database administrator; there is no browser restore button.
+- **Clan settings → Download JSON backup** exports players, rules, entries, private evidence, ChestTracker import receipts, and the audit log. Store that file privately. It excludes passwords and login sessions. Restoring a full backup currently requires a database administrator. Restore ChestTracker receipts before their imported entries to preserve deduplication.
 
 ## Development
 

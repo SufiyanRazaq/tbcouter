@@ -1,0 +1,129 @@
+.chesttracker-grid {
+  align-items: start;
+}
+
+.sidebar {
+  overflow-y: auto;
+}
+
+.sidebar > * {
+  flex-shrink: 0;
+}
+
+.chesttracker-content {
+  padding: 0 27px;
+}
+
+.chesttracker-content .form-error {
+  margin-inline: 0;
+}
+
+.chesttracker-timestamps,
+.chesttracker-counts {
+  margin: 0;
+}
+
+.chesttracker-timestamps > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 14px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.chesttracker-content dt,
+.chesttracker-detail span,
+.chesttracker-detail small {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.chesttracker-content dd {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.chesttracker-counts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.chesttracker-counts > div {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px;
+}
+
+.chesttracker-counts dd {
+  font-size: 19px;
+}
+
+.chesttracker-detail {
+  display: grid;
+  gap: 4px;
+}
+
+.chesttracker-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #efe5cb;
+  border-radius: 6px;
+  background: #faf5e9;
+  color: #776133;
+  font-size: 11px;
+}
+
+.chesttracker-link {
+  width: fit-content;
+}
+
+.chesttracker-progress {
+  margin-top: 14px;
+}
+
+.chesttracker-changes {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chesttracker-changes > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.chesttracker-changes strong {
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.chesttracker-changes p {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.chesttracker-changes button {
+  flex: none;
+}
+
+.chesttracker-actions {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 550px) {
+  .chesttracker-content {
+    padding-inline: 20px;
+  }
+}

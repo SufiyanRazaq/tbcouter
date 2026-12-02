@@ -1,23 +1,44 @@
 export const normalize = (value) => String(value ?? '').normalize('NFKC').toLocaleLowerCase('en').replace(/[‘’`]/g, "'").replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' ');
 
+export function chestSourceLevel(source) {
+  return Number(String(source ?? '').match(/(?:level|l)\s*[-:.]?\s*(\d{1,3})(?!\d)/i)?.[1] || 0);
+}
+
 export function parseReading(text) {
   const lines = String(text).replace(/;/g, ':').split(/\r?\n/).map(x => x.trim()).filter(Boolean);
   const from = lines.find(x => /^from\s*:/i.test(x));
   const source = lines.find(x => /^source\s*:/i.test(x));
   const chest = lines.find(x => !/^(from|source|time left|open|clan)\b\s*:?/i.test(x));
   const sourceText = (source?.replace(/^source\s*:\s*/i, '') ?? '').replace(/[.]+$/, '');
-  const match = sourceText.match(/(?:level|l)\s*[-:.]?\s*(\d{1,3})(?!\d)/i);
   return {
     playerName: (from?.replace(/^from\s*:\s*/i, '') ?? '').replace(/[.,:;]+$/, '').trim(),
     chestName: (chest ?? '').replace(/[.]+$/, ''),
     source: sourceText,
-    level: match ? Number(match[1]) : 0,
+    level: chestSourceLevel(sourceText),
   };
 }
 
 function aliases(record) {
   try { return Array.isArray(record.aliases) ? record.aliases : JSON.parse(record.aliases || '[]'); }
   catch { return []; }
+}
+
+function resolveChest(reading, candidates, rules, knownChest, structured) {
+  const reasons = [];
+  if (candidates.length !== 1) reasons.push(candidates.length > 1 ? 'Player name matches multiple aliases' : structured ? 'Player is missing from the clan roster' : 'Player is missing or not in the active roster');
+  if (rules.length !== 1) reasons.push(rules.length > 1 ? 'More than one scoring rule matches' : 'No exact scoring rule for this source and level');
+  if (!knownChest) reasons.push('Chest name needs confirmation');
+  if (!reading.source) reasons.push('Chest source was not read');
+  return {
+    ...reading, chestName: knownChest || reading.chestName || 'Unread chest',
+    playerId: candidates.length === 1 ? candidates[0].id : null,
+    playerName: candidates.length === 1 ? candidates[0].name : reading.playerName || 'Unknown player',
+    catalogId: rules.length === 1 ? rules[0].id : null,
+    points: rules.length === 1 ? rules[0].points : 0,
+    category: rules.length === 1 ? rules[0].category || '' : '',
+    status: reasons.length ? 'review' : 'confirmed',
+    reviewReason: reasons.join('. '),
+  };
 }
 
 export function resolveReading(input, players, catalog, chestNames = []) {
@@ -27,25 +48,57 @@ export function resolveReading(input, players, catalog, chestNames = []) {
   const sourceKey = normalize(reading.source);
   const chestKey = normalize(reading.chestName);
   const sourceMatches = catalog.filter(c => c.active && [c.source, ...aliases(c)].some(s => normalize(s) === sourceKey) && sourceKey && Number(c.level) === reading.level);
-  const chestMatches = catalog.filter(c => c.active && [c.name, ...aliases(c)].some(s => normalize(s) === chestKey) && Number(c.level) === reading.level);
-  const rules = sourceMatches.length ? sourceMatches : chestMatches;
-  const knownChest = [...chestNames, ...catalog.map(c => c.name)].find(n => normalize(n) === chestKey);
-  const reasons = [];
-  if (candidates.length !== 1) reasons.push(candidates.length > 1 ? 'Player name matches multiple aliases' : 'Player is missing or not in the active roster');
-  if (rules.length !== 1) reasons.push(rules.length > 1 ? 'More than one scoring rule matches' : 'No exact scoring rule for this source and level');
-  if (!knownChest) reasons.push('Chest name needs confirmation');
-  if (!reading.source) reasons.push('Chest source was not read');
+  const exactSourceRules = sourceMatches.filter(c => c.match_name);
+  const chestMatches = catalog.filter(c => c.active && !c.match_name && [c.name, ...aliases(c)].some(s => normalize(s) === chestKey) && Number(c.level) === reading.level);
+  const rules = exactSourceRules.length
+    ? exactSourceRules.filter(c => normalize(c.match_name) === chestKey)
+    : sourceMatches.length ? sourceMatches : chestMatches;
+  const knownChest = [...chestNames, ...catalog.map(c => c.match_name || c.name)].find(n => normalize(n) === chestKey);
+  const record = resolveChest(reading, candidates, rules, knownChest, false);
+  const reasons = [record.reviewReason];
   if (Number(input.confidence) < 90) reasons.push('OCR confidence is below 90%');
   if (Number(input.consensus) < 2) reasons.push('Reading was not confirmed in two frames');
   if (input.ambiguous) reasons.push('The row changed before its reading was stable');
-  return {
-    ...reading, chestName: knownChest || reading.chestName || 'Unread chest',
-    playerId: candidates.length === 1 ? candidates[0].id : null,
-    playerName: candidates.length === 1 ? candidates[0].name : reading.playerName || 'Unknown player',
-    catalogId: rules.length === 1 ? rules[0].id : null,
-    points: rules.length === 1 ? rules[0].points : 0,
-    status: reasons.length ? 'review' : 'confirmed',
-    reviewReason: reasons.join('. '),
+  const reviewReason = reasons.filter(Boolean).join('. ');
+  return { ...record, status: reviewReason ? 'review' : 'confirmed', reviewReason };
+}
+
+export function structuredReadingResolver(players, catalog, chestNames = []) {
+  const roster = new Map();
+  const scoring = new Map();
+  const knownChests = new Map();
+  for (const name of [...chestNames, ...catalog.map(c => c.match_name || c.name)]) {
+    const key = normalize(name);
+    if (key && !knownChests.has(key)) knownChests.set(key, name);
+  }
+  for (const player of players) {
+    for (const key of new Set([player.name, ...aliases(player)].map(normalize))) {
+      if (!key) continue;
+      if (!roster.has(key)) roster.set(key, []);
+      roster.get(key).push(player);
+    }
+  }
+  for (const rule of catalog) {
+    if (!rule.active) continue;
+    for (const key of new Set([rule.source, ...aliases(rule)].map(normalize))) {
+      if (!key) continue;
+      const sourceKey = `${rule.level}:${key}`;
+      if (!scoring.has(sourceKey)) scoring.set(sourceKey, { exact: new Map(), general: [] });
+      const { exact, general } = scoring.get(sourceKey);
+      if (rule.match_name) {
+        const name = normalize(rule.match_name);
+        if (!exact.has(name)) exact.set(name, []);
+        exact.get(name).push(rule);
+      } else general.push(rule);
+    }
+  }
+
+  return (reading) => {
+    const level = reading.level ?? chestSourceLevel(reading.source);
+    const source = scoring.get(`${level}:${normalize(reading.source)}`);
+    const name = normalize(reading.chestName);
+    const rules = source?.exact.size ? source.exact.get(name) : source?.general;
+    return resolveChest({ ...reading, level }, roster.get(normalize(reading.playerName)) || [], rules || [], knownChests.get(name), true);
   };
 }
 
